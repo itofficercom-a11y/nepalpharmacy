@@ -1,0 +1,6 @@
+{
+  "name": "Nepal Pharmacy ERP",
+  "description": "All-in-One Pharmacy Management System for Nepal — keyboard POS billing, FEFO batch and expiry tracking, strip and tablet inventory, PAN/VAT invoices, customer dues, accounting, QR payments, and staff role access.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
