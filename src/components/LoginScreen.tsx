@@ -1,53 +1,96 @@
 import React, { useState } from 'react';
-import { ShieldCheck, KeyRound, Building2, Globe } from 'lucide-react';
-import { signInWithGoogle, setStaffSessionToken } from '../lib/firebase.ts';
+import { ShieldCheck, KeyRound, Building2, Globe, Eye, EyeOff } from 'lucide-react';
+import {
+  formatFirebaseAuthError,
+  logOutFirebase,
+  setStaffSessionToken,
+  signInWithGoogle,
+} from '../lib/firebase.ts';
 import type { Lang } from '../lib/i18n.ts';
 
 interface LoginScreenProps {
   lang: Lang;
+  externalError?: string;
+  onClearExternalError?: () => void;
   onToggleLang: () => void;
-  onStaffSignedIn: () => Promise<void>;
+  onSignedIn: (recordLogin?: boolean) => Promise<{ ok: boolean; error?: string }>;
 }
 
-export function LoginScreen({ lang, onToggleLang, onStaffSignedIn }: LoginScreenProps) {
-  const [mode, setMode] = useState<'google' | 'staff'>('google');
+export function LoginScreen({
+  lang,
+  externalError = '',
+  onClearExternalError,
+  onToggleLang,
+  onSignedIn,
+}: LoginScreenProps) {
+  const [mode, setMode] = useState<'owner' | 'staff'>('owner');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const handleGoogleSignIn = async () => {
+  const visibleError = error || externalError;
+
+  const clearErrors = () => {
     setError('');
+    onClearExternalError?.();
+  };
+
+  const handleGoogleSignIn = async () => {
+    clearErrors();
     setLoading(true);
     try {
       setStaffSessionToken(null);
       await signInWithGoogle();
+      const result = await onSignedIn(true);
+      if (!result.ok) {
+        setError(result.error || 'Unable to verify your Google account with the server.');
+        await logOutFirebase().catch(() => {});
+      }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      setError(msg);
+      setError(formatFirebaseAuthError(err));
     } finally {
       setLoading(false);
     }
   };
 
-  const handleStaffLogin = async (e: React.FormEvent) => {
+  const handlePasswordLogin = async (e: React.FormEvent, portal: 'owner' | 'staff') => {
     e.preventDefault();
-    setError('');
+    clearErrors();
+    if (!username.trim() || !password) {
+      setError('Please enter both username/email and password.');
+      return;
+    }
     setLoading(true);
     try {
+      // Clear any previous Firebase Auth session so it cannot collide with password login
+      await logOutFirebase().catch(() => {});
+      setStaffSessionToken(null);
+
       const res = await fetch('/api/auth/staff-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({
+          username: username.trim(),
+          password,
+          portal,
+        }),
       });
-      const data = (await res.json()) as { token?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
       if (!res.ok || !data.token) {
-        setError(data.error || 'Invalid staff credentials.');
+        setError(data.error || 'Invalid login credentials.');
         return;
       }
+
       setStaffSessionToken(data.token);
-      await onStaffSignedIn();
+      const result = await onSignedIn(false);
+      if (!result.ok) {
+        setStaffSessionToken(null);
+        setError(result.error || 'Sign-in succeeded, but loading your account failed. Please try again.');
+      }
     } catch {
+      setStaffSessionToken(null);
       setError('Unable to reach server. Please try again.');
     } finally {
       setLoading(false);
@@ -114,22 +157,22 @@ export function LoginScreen({ lang, onToggleLang, onStaffSignedIn }: LoginScreen
                 <button
                   type="button"
                   onClick={() => {
-                    setMode('google');
-                    setError('');
+                    setMode('owner');
+                    clearErrors();
                   }}
                   className={`flex-1 py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    mode === 'google'
+                    mode === 'owner'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {lang === 'ne' ? 'मालिक / Google लगइन' : 'Owner / Google Sign-In'}
+                  {lang === 'ne' ? 'मालिक लगइन (Owner)' : 'Owner Login'}
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setMode('staff');
-                    setError('');
+                    clearErrors();
                   }}
                   className={`flex-1 py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                     mode === 'staff'
@@ -137,20 +180,20 @@ export function LoginScreen({ lang, onToggleLang, onStaffSignedIn }: LoginScreen
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {lang === 'ne' ? 'स्टाफ लगइन' : 'Staff Password Login'}
+                  {lang === 'ne' ? 'स्टाफ लगइन (Staff)' : 'Staff Login'}
                 </button>
               </div>
 
-              {mode === 'google' ? (
-                <div className="space-y-5">
+              {mode === 'owner' ? (
+                <div className="space-y-4">
                   <div>
                     <h2 className="font-display text-xl font-bold text-slate-900">
-                      {lang === 'ne' ? 'फार्मेसी ड्यासबोर्डमा प्रवेश' : 'Sign in to Pharmacy ERP'}
+                      {lang === 'ne' ? 'मालिक खाता लगइन' : 'Owner Sign-In'}
                     </h2>
-                    <p className="text-sm text-slate-500 mt-1">
+                    <p className="text-xs text-slate-500 mt-1">
                       {lang === 'ne'
-                        ? 'तपाईंको Google खाताबाट सुरक्षित रूपमा लगइन गर्नुहोस्। पहिलो लगइनलाई मालिक (Owner) अधिकार प्राप्त हुन्छ।'
-                        : 'Authenticate securely with your Google account. The primary account receives full Owner permissions.'}
+                        ? 'Google खाता वा तपाईंले सेट गरेको मालिक पासवर्डबाट लगइन गर्नुहोस्।'
+                        : 'Sign in with Google or your Owner username/email and password.'}
                     </p>
                   </div>
 
@@ -158,7 +201,7 @@ export function LoginScreen({ lang, onToggleLang, onStaffSignedIn }: LoginScreen
                     type="button"
                     disabled={loading}
                     onClick={handleGoogleSignIn}
-                    className="w-full py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-medium text-sm rounded-lg transition-colors flex items-center justify-center gap-2.5 cursor-pointer"
+                    className="w-full py-2.5 px-4 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-medium text-sm rounded-lg transition-colors flex items-center justify-center gap-2.5 cursor-pointer"
                   >
                     <ShieldCheck className="w-4 h-4" />
                     {loading
@@ -170,33 +213,99 @@ export function LoginScreen({ lang, onToggleLang, onStaffSignedIn }: LoginScreen
                         : 'Continue with Google'}
                   </button>
 
-                  <div className="pt-3 border-t border-slate-100 text-xs text-slate-500 flex items-start gap-2">
-                    <Building2 className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                  <div className="relative flex items-center py-1">
+                    <div className="flex-grow border-t border-slate-200" />
+                    <span className="px-3 text-[11px] font-medium text-slate-400">
+                      {lang === 'ne' ? 'वा पासवर्ड प्रयोग गर्नुहोस्' : 'or owner password'}
+                    </span>
+                    <div className="flex-grow border-t border-slate-200" />
+                  </div>
+
+                  <form onSubmit={(e) => void handlePasswordLogin(e, 'owner')} className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        {lang === 'ne' ? 'युजरनेम वा इमेल' : 'Owner Username or Email'}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder="e.g. owner or email@example.com"
+                        className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        {lang === 'ne' ? 'पासवर्ड' : 'Owner Password'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Enter owner password"
+                          className="w-full px-3.5 py-2 pr-10 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((v) => !v)}
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-medium text-sm rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <KeyRound className="w-4 h-4" />
+                      {loading
+                        ? 'Verifying...'
+                        : lang === 'ne'
+                          ? 'मालिक पासवर्डबाट लगइन'
+                          : 'Sign In as Owner'}
+                    </button>
+                  </form>
+
+                  <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500 flex items-start gap-2">
+                    <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
                     <span>
-                      Connected to PostgreSQL with Himalayan Care Pharmacy demo inventory, FEFO batches, and Nepal BS calendar ready to test.
+                      {lang === 'ne'
+                        ? 'पहिलो पटक Google बाट लगइन गरी Staff & Roles बाट मालिक पासवर्ड सेट गर्न सकिन्छ।'
+                        : 'First time? Sign in with Google, then set an Owner username & password under Staff & Roles for password login.'}
                     </span>
                   </div>
                 </div>
               ) : (
-                <form onSubmit={handleStaffLogin} className="space-y-4">
+                <form onSubmit={(e) => void handlePasswordLogin(e, 'staff')} className="space-y-4">
                   <div>
                     <h2 className="font-display text-xl font-bold text-slate-900">
                       {lang === 'ne' ? 'स्टाफ खाता लगइन' : 'Staff Account Login'}
                     </h2>
-                    <p className="text-sm text-slate-500 mt-1">
+                    <p className="text-xs text-slate-500 mt-1">
                       {lang === 'ne'
-                        ? 'मालिकले बनाइदिएको युजरनेम र पासवर्ड प्रयोग गर्नुहोस्।'
-                        : 'Use the username and password created by your pharmacy owner in Staff & Roles.'}
+                        ? 'फार्मेसी मालिकले बनाइदिएको युजरनेम (वा इमेल) र पासवर्ड प्रयोग गर्नुहोस्।'
+                        : 'Use the username (or email) and password assigned by your pharmacy owner under Staff & Roles.'}
                     </p>
                   </div>
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Username or Email
+                      {lang === 'ne' ? 'स्टाफ युजरनेम वा इमेल' : 'Staff Username or Email'}
                     </label>
                     <input
                       type="text"
                       required
+                      autoComplete="username"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
                       placeholder="e.g. cashier1"
@@ -206,16 +315,27 @@ export function LoginScreen({ lang, onToggleLang, onStaffSignedIn }: LoginScreen
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Password
+                      {lang === 'ne' ? 'पासवर्ड' : 'Password'}
                     </label>
-                    <input
-                      type="password"
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Enter staff password"
-                      className="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="current-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter staff password"
+                        className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                   </div>
 
                   <button
@@ -224,14 +344,24 @@ export function LoginScreen({ lang, onToggleLang, onStaffSignedIn }: LoginScreen
                     className="w-full py-3 px-4 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-medium text-sm rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <KeyRound className="w-4 h-4" />
-                    {loading ? 'Verifying...' : 'Sign In as Staff'}
+                    {loading
+                      ? 'Verifying...'
+                      : lang === 'ne'
+                        ? 'स्टाफ लगइन गर्नुहोस्'
+                        : 'Sign In as Staff'}
                   </button>
+
+                  <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500">
+                    {lang === 'ne'
+                      ? 'नयाँ स्टाफ खाता बनाउन वा पासवर्ड रिसेट गर्न मालिक खाताबाट लगइन गरी Staff & Roles मा जानुहोस्।'
+                      : 'Need a staff login or password reset? Ask the pharmacy owner to create an account or reset your password in Staff & Roles.'}
+                  </div>
                 </form>
               )}
 
-              {error && (
-                <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
-                  {error}
+              {visibleError && (
+                <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 leading-relaxed">
+                  {visibleError}
                 </div>
               )}
             </div>

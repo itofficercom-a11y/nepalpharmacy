@@ -77,30 +77,58 @@ export default function App() {
   const [lang, setLang] = useState<Lang>('en');
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [authError, setAuthError] = useState('');
   const [pharmacy, setPharmacy] = useState<PharmacyInfo | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
   const [resumeSaleId, setResumeSaleId] = useState<number | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const loadAccountContext = useCallback(async () => {
-    try {
-      const res = await authFetch('/api/auth/me');
-      if (!res.ok) {
+  const loadAccountContext = useCallback(
+    async (recordLogin = false): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await authFetch(recordLogin ? '/api/auth/me?recordLogin=1' : '/api/auth/me');
+        const data = (await res.json().catch(() => ({}))) as {
+          user?: AuthUser;
+          pharmacy?: PharmacyInfo;
+          error?: string;
+        };
+        if (!res.ok || !data.user) {
+          const msg = data.error || 'Unable to verify your login session. Please try again.';
+          setUser(null);
+          setAuthError(msg);
+          return { ok: false, error: msg };
+        }
+        setUser(data.user);
+        setPharmacy(data.pharmacy ?? null);
+        setAuthError('');
+        setActiveNav((prev) => {
+          const allowed = NAV_ITEMS.some(
+            (n) =>
+              n.key === prev &&
+              (data.user!.roleName === 'owner' || data.user!.permissions.includes(n.permission)),
+          );
+          return allowed ? prev : 'dashboard';
+        });
+        return { ok: true };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to reach server.';
         setUser(null);
-        return;
+        setAuthError(msg);
+        return { ok: false, error: msg };
       }
-      const data = (await res.json()) as { user: AuthUser; pharmacy: PharmacyInfo };
-      setUser(data.user);
-      setPharmacy(data.pharmacy);
-    } catch {
-      setUser(null);
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser || getStaffSessionToken()) {
-        await loadAccountContext();
+      // Do not disturb an active staff/owner password session when Firebase emits null
+      if (getStaffSessionToken()) {
+        setAuthReady(true);
+        return;
+      }
+      if (fbUser) {
+        await loadAccountContext(false);
       } else {
         setUser(null);
       }
@@ -125,14 +153,16 @@ export default function App() {
     try {
       if (getStaffSessionToken()) {
         await authFetch('/api/auth/logout', { method: 'POST' });
-        setStaffSessionToken(null);
       }
-      await logOutFirebase();
     } catch {
-      // clear local state anyway
+      // ignore network error on sign-out
+    } finally {
+      setStaffSessionToken(null);
+      await logOutFirebase().catch(() => {});
+      setUser(null);
+      setAuthError('');
+      setActiveNav('dashboard');
     }
-    setUser(null);
-    setActiveNav('dashboard');
   };
 
   if (!authReady) {
@@ -147,8 +177,10 @@ export default function App() {
     return (
       <LoginScreen
         lang={lang}
+        externalError={authError}
+        onClearExternalError={() => setAuthError('')}
         onToggleLang={() => setLang((l) => (l === 'en' ? 'ne' : 'en'))}
-        onStaffSignedIn={loadAccountContext}
+        onSignedIn={loadAccountContext}
       />
     );
   }
@@ -229,7 +261,7 @@ export default function App() {
           <div className="px-2">
             <div className="font-semibold text-slate-900 truncate">{user.fullName}</div>
             <div className="text-[11px] text-slate-500 capitalize truncate">
-              {user.roleName} · {user.email}
+              {user.roleName} · @{user.username}
             </div>
           </div>
           <button
@@ -325,14 +357,18 @@ export default function App() {
             <StaffAndSettingsView
               mode="staff"
               currentUser={user}
-              onPharmacyUpdated={loadAccountContext}
+              onPharmacyUpdated={async () => {
+                await loadAccountContext(false);
+              }}
             />
           )}
           {activeNav === 'settings' && (
             <StaffAndSettingsView
               mode="settings"
               currentUser={user}
-              onPharmacyUpdated={loadAccountContext}
+              onPharmacyUpdated={async () => {
+                await loadAccountContext(false);
+              }}
             />
           )}
         </main>

@@ -25,6 +25,7 @@ export interface AuthUser {
   roleName: 'owner' | 'manager' | 'pharmacist' | 'cashier' | 'inventory';
   permissions: string[];
   branchId: number | null;
+  hasPassword?: boolean;
 }
 
 export interface PharmacyInfo {

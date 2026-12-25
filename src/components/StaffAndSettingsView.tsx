@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { UserPlus, Download, Building2, Save } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { UserPlus, Download, Building2, Save, KeyRound, Trash2, X } from 'lucide-react';
+import { authFetch, getStaffSessionToken } from '../lib/firebase.ts';
 import { downloadJson } from '../lib/exportUtils.ts';
 import type { AuthUser, BranchInfo, PharmacyInfo } from '../types/erp.ts';
 
@@ -14,6 +14,8 @@ interface StaffMember {
   roleName: string;
   roleDisplayName: string;
   isActive: boolean;
+  hasPassword?: boolean;
+  hasGoogleLinked?: boolean;
   lastLoginAt: string | null;
 }
 
@@ -68,6 +70,23 @@ export function StaffAndSettingsView({
     branchId: '',
   });
 
+  // Self-service Owner/Account password & username form
+  const [myCreds, setMyCreds] = useState({
+    username: currentUser.username,
+    currentPassword: '',
+    newPassword: '',
+    confirmPassword: '',
+  });
+  const [savingCreds, setSavingCreds] = useState(false);
+
+  // Modals for Reset Staff Password & Remove Staff
+  const [resetTarget, setResetTarget] = useState<StaffMember | null>(null);
+  const [resetPassword, setResetPassword] = useState('');
+  const [resetting, setResetting] = useState(false);
+
+  const [removeTarget, setRemoveTarget] = useState<StaffMember | null>(null);
+  const [removing, setRemoving] = useState(false);
+
   const [pharmacy, setPharmacy] = useState<PharmacyInfo | null>(null);
   const [branchForm, setBranchForm] = useState({ name: '', code: '', address: '', phone: '' });
   const [error, setError] = useState('');
@@ -75,6 +94,10 @@ export function StaffAndSettingsView({
 
   const canManageStaff = currentUser.roleName === 'owner' || currentUser.permissions.includes('staff:manage');
   const canManageSettings = currentUser.roleName === 'owner' || currentUser.permissions.includes('settings:manage');
+
+  useEffect(() => {
+    setMyCreds((prev) => ({ ...prev, username: currentUser.username }));
+  }, [currentUser.username]);
 
   const load = async () => {
     setError('');
@@ -115,6 +138,67 @@ export function StaffAndSettingsView({
     void load();
   }, [mode]);
 
+  const handleSaveMyCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setMessage('');
+
+    if (myCreds.newPassword && myCreds.newPassword !== myCreds.confirmPassword) {
+      setError('New password and confirmation do not match.');
+      return;
+    }
+    if (myCreds.newPassword && myCreds.newPassword.length < 6) {
+      setError('New password must be at least 6 characters.');
+      return;
+    }
+
+    setSavingCreds(true);
+    try {
+      const payload: Record<string, string> = {};
+      if (myCreds.username.trim() && myCreds.username.trim().toLowerCase() !== currentUser.username.toLowerCase()) {
+        payload['username'] = myCreds.username.trim().toLowerCase();
+      }
+      if (myCreds.newPassword) {
+        payload['newPassword'] = myCreds.newPassword;
+        if (myCreds.currentPassword) payload['currentPassword'] = myCreds.currentPassword;
+      }
+
+      if (Object.keys(payload).length === 0) {
+        setError('Enter a new username or password to update.');
+        return;
+      }
+
+      const res = await authFetch('/api/auth/account', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        username?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setError(data.error || 'Unable to update login credentials.');
+        return;
+      }
+
+      setMyCreds({
+        username: data.username || myCreds.username,
+        currentPassword: '',
+        newPassword: '',
+        confirmPassword: '',
+      });
+      setMessage(
+        `Login credentials updated! You can sign in using "@${data.username || currentUser.username}" or "${currentUser.email}" with your password.`,
+      );
+      await onPharmacyUpdated();
+      if (mode === 'staff') void load();
+    } catch {
+      setError('Failed to save login credentials.');
+    } finally {
+      setSavingCreds(false);
+    }
+  };
+
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -125,16 +209,22 @@ export function StaffAndSettingsView({
         body: JSON.stringify({
           ...staffForm,
           roleId: Number(staffForm.roleId),
-          branchId: staffForm.branchId ? Number(staffForm.branchId) : 1,
+          branchId: staffForm.branchId ? Number(staffForm.branchId) : undefined,
         }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as {
+        staff?: { username: string; fullName: string };
+        error?: string;
+      };
       if (!res.ok) {
         setError(data.error || 'Could not create staff user.');
         return;
       }
+      const createdUser = data.staff?.username || staffForm.username.trim().toLowerCase();
       setStaffForm({ fullName: '', username: '', email: '', phone: '', password: '', roleId: '', branchId: '' });
-      setMessage('Staff account created with hashed password. They can now sign in via Staff Password Login.');
+      setMessage(
+        `Staff account created! They can now log in on the Staff Login tab using username "@${createdUser}" and the password you set.`,
+      );
       void load();
     } catch {
       setError('Failed to create staff account.');
@@ -142,29 +232,97 @@ export function StaffAndSettingsView({
   };
 
   const handleToggleActive = async (member: StaffMember) => {
+    setError('');
+    setMessage('');
     try {
       const res = await authFetch(`/api/staff/${member.id}`, {
         method: 'PUT',
         body: JSON.stringify({ isActive: !member.isActive }),
       });
-      if (res.ok) void load();
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setError(data.error || 'Update failed.');
+        return;
+      }
+      setMessage(`${member.fullName} is now ${!member.isActive ? 'Active' : 'Disabled'}.`);
+      void load();
     } catch {
       setError('Update failed.');
     }
   };
 
   const handleRoleChange = async (member: StaffMember, nextRoleId: number) => {
+    setError('');
+    setMessage('');
     try {
       const res = await authFetch(`/api/staff/${member.id}`, {
         method: 'PUT',
         body: JSON.stringify({ roleId: nextRoleId }),
       });
-      if (res.ok) {
-        setMessage(`Updated role for ${member.fullName}.`);
-        void load();
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setError(data.error || 'Role update failed.');
+        return;
       }
+      setMessage(`Updated role for ${member.fullName}.`);
+      void load();
     } catch {
       setError('Role update failed.');
+    }
+  };
+
+  const handleResetStaffPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    if (resetPassword.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
+    setResetting(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await authFetch(`/api/staff/${resetTarget.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ newPassword: resetPassword }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setError(data.error || 'Password reset failed.');
+        return;
+      }
+      setMessage(
+        `Password updated for ${resetTarget.fullName} (@${resetTarget.username}). Any old sessions were signed out.`,
+      );
+      setResetTarget(null);
+      setResetPassword('');
+      void load();
+    } catch {
+      setError('Password reset failed.');
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const handleConfirmRemoveStaff = async () => {
+    if (!removeTarget) return;
+    setRemoving(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await authFetch(`/api/staff/${removeTarget.id}`, { method: 'DELETE' });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+      if (!res.ok) {
+        setError(data.error || 'Unable to remove staff account.');
+        return;
+      }
+      setMessage(data.message || `Removed staff account ${removeTarget.fullName} (@${removeTarget.username}).`);
+      setRemoveTarget(null);
+      void load();
+    } catch {
+      setError('Unable to remove staff account.');
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -227,6 +385,93 @@ export function StaffAndSettingsView({
     }
   };
 
+  const myCredentialsCard = (
+    <form
+      onSubmit={handleSaveMyCredentials}
+      className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="font-display font-semibold text-sm text-slate-900 flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-teal-700" />
+            My Login Credentials ({currentUser.roleName === 'owner' ? 'Owner Login' : 'Staff Account'})
+          </div>
+          <p className="text-[11px] text-slate-500 mt-0.5">
+            {currentUser.hasPassword
+              ? `Password login is enabled for @${currentUser.username} (${currentUser.email}). Update your username or password below.`
+              : `Set a password (and optional easy username) so you can also sign in with Owner/Staff Password Login without Google.`}
+          </p>
+        </div>
+        <span
+          className={`px-2.5 py-1 rounded text-[11px] font-semibold ${
+            currentUser.hasPassword
+              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+              : 'bg-amber-50 text-amber-800 border border-amber-200'
+          }`}
+        >
+          {currentUser.hasPassword ? 'Password Login Enabled' : 'Google Only — No Password Set'}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div>
+          <label className="block font-semibold text-slate-700 mb-1">Username</label>
+          <input
+            value={myCreds.username}
+            onChange={(e) => setMyCreds({ ...myCreds, username: e.target.value })}
+            placeholder="e.g. owner"
+            className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono-num"
+          />
+        </div>
+        {currentUser.hasPassword && Boolean(getStaffSessionToken()) && (
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">Current Password</label>
+            <input
+              type="password"
+              value={myCreds.currentPassword}
+              onChange={(e) => setMyCreds({ ...myCreds, currentPassword: e.target.value })}
+              placeholder="Required to change password"
+              className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+            />
+          </div>
+        )}
+        <div>
+          <label className="block font-semibold text-slate-700 mb-1">
+            New Password <span className="font-normal text-slate-400">(min 6 chars)</span>
+          </label>
+          <input
+            type="password"
+            minLength={6}
+            value={myCreds.newPassword}
+            onChange={(e) => setMyCreds({ ...myCreds, newPassword: e.target.value })}
+            placeholder="Enter new password"
+            className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+          />
+        </div>
+        <div>
+          <label className="block font-semibold text-slate-700 mb-1">Confirm New Password</label>
+          <input
+            type="password"
+            minLength={6}
+            value={myCreds.confirmPassword}
+            onChange={(e) => setMyCreds({ ...myCreds, confirmPassword: e.target.value })}
+            placeholder="Re-enter password"
+            className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+          />
+        </div>
+        <div className="flex items-end">
+          <button
+            type="submit"
+            disabled={savingCreds}
+            className="w-full py-2 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-semibold rounded-lg cursor-pointer"
+          >
+            {savingCreds ? 'Saving...' : 'Save Credentials'}
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+
   if (mode === 'staff') {
     return (
       <div className="space-y-6">
@@ -235,12 +480,14 @@ export function StaffAndSettingsView({
             Staff, Roles & Audit Trail (स्टाफ लगइन)
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Backend-enforced role permissions (Owner, Manager, Pharmacist, Cashier, Inventory), login history & activity audit log
+            Manage Owner & Staff passwords, backend-enforced role permissions (Owner, Manager, Pharmacist, Cashier, Inventory), login history & audit log
           </p>
         </div>
 
         {error && <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">{error}</div>}
         {message && <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">{message}</div>}
+
+        {myCredentialsCard}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {canManageStaff && (
@@ -261,7 +508,7 @@ export function StaffAndSettingsView({
                   required
                   value={staffForm.username}
                   onChange={(e) => setStaffForm({ ...staffForm, username: e.target.value })}
-                  placeholder="Username *"
+                  placeholder="Username (e.g. cashier1) *"
                   className="px-3 py-2 border border-slate-200 rounded-lg font-mono-num"
                 />
                 <input
@@ -324,14 +571,15 @@ export function StaffAndSettingsView({
 
           <div className={`${canManageStaff ? 'lg:col-span-8' : 'lg:col-span-12'} bg-white border border-slate-200 rounded-xl overflow-hidden`}>
             <div className="px-4 py-3 border-b border-slate-200 font-display font-semibold text-sm">
-              Staff Directory ({staff.length})
+              Staff & Owner Directory ({staff.length})
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500 text-left bg-slate-50/70">
-                    <th className="py-2.5 px-3">Staff Member</th>
+                    <th className="py-2.5 px-3">Account</th>
                     <th className="py-2.5 px-3">Role</th>
+                    <th className="py-2.5 px-3">Login Method</th>
                     <th className="py-2.5 px-3">Status</th>
                     <th className="py-2.5 px-3 text-right">Action</th>
                   </tr>
@@ -340,7 +588,12 @@ export function StaffAndSettingsView({
                   {staff.map((m) => (
                     <tr key={m.id}>
                       <td className="py-2.5 px-3">
-                        <div className="font-semibold text-slate-900">{m.fullName}</div>
+                        <div className="font-semibold text-slate-900">
+                          {m.fullName}
+                          {m.id === currentUser.id && (
+                            <span className="ml-1.5 text-[10px] font-medium text-teal-700">(You)</span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-slate-500 font-mono-num">
                           @{m.username} · {m.email}
                         </div>
@@ -362,6 +615,15 @@ export function StaffAndSettingsView({
                           <span className="font-medium text-slate-800">{m.roleDisplayName}</span>
                         )}
                       </td>
+                      <td className="py-2.5 px-3 text-[11px] text-slate-600">
+                        {m.hasPassword && m.hasGoogleLinked
+                          ? 'Google + Password'
+                          : m.hasPassword
+                            ? 'Password'
+                            : m.hasGoogleLinked
+                              ? 'Google Only'
+                              : 'No Password'}
+                      </td>
                       <td className="py-2.5 px-3">
                         <span className={m.isActive ? 'text-emerald-700 font-medium' : 'text-red-700 font-medium'}>
                           {m.isActive ? 'Active' : 'Disabled'}
@@ -369,13 +631,33 @@ export function StaffAndSettingsView({
                       </td>
                       <td className="py-2.5 px-3 text-right">
                         {canManageStaff && m.id !== currentUser.id && (
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleActive(m)}
-                            className="px-2.5 py-1 border border-slate-200 rounded text-[11px] hover:bg-slate-100 cursor-pointer"
-                          >
-                            {m.isActive ? 'Disable' : 'Enable'}
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResetTarget(m);
+                                setResetPassword('');
+                              }}
+                              className="px-2 py-1 border border-slate-200 rounded text-[11px] text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              Reset Password
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleActive(m)}
+                              className="px-2 py-1 border border-slate-200 rounded text-[11px] text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              {m.isActive ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRemoveTarget(m)}
+                              title="Remove account"
+                              className="p-1 border border-red-200 rounded text-red-600 hover:bg-red-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -406,7 +688,7 @@ export function StaffAndSettingsView({
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 font-display font-semibold text-sm">
-              Recent Staff Login History
+              Recent Login History
             </div>
             <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
               {loginRows.map((l) => (
@@ -425,6 +707,99 @@ export function StaffAndSettingsView({
             </div>
           </div>
         </div>
+
+        {/* Reset Staff Password Modal */}
+        {resetTarget && (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleResetStaffPassword}
+              className="bg-white rounded-xl border border-slate-200 max-w-md w-full p-5 space-y-4 text-xs"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Reset Password — {resetTarget.fullName}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setResetTarget(null)}
+                  className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-slate-600">
+                Set a new login password for <span className="font-mono-num font-semibold">@{resetTarget.username}</span> ({resetTarget.email}). Existing sessions will be signed out immediately.
+              </p>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">New Password (min 6 characters)</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  autoFocus
+                  value={resetPassword}
+                  onChange={(e) => setResetPassword(e.target.value)}
+                  placeholder="Enter new password"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setResetTarget(null)}
+                  className="px-4 py-2 border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={resetting}
+                  className="px-4 py-2 bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-semibold rounded-lg cursor-pointer"
+                >
+                  {resetting ? 'Updating...' : 'Update Password'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* Remove Staff Confirmation Modal */}
+        {removeTarget && (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl border border-slate-200 max-w-md w-full p-5 space-y-4 text-xs">
+              <div className="flex items-center justify-between">
+                <h3 className="font-display font-bold text-base text-slate-900">Remove Staff Account?</h3>
+                <button
+                  type="button"
+                  onClick={() => setRemoveTarget(null)}
+                  className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-slate-600 leading-relaxed">
+                Are you sure you want to remove <span className="font-semibold text-slate-900">{removeTarget.fullName}</span> (<span className="font-mono-num">@{removeTarget.username}</span>)? Active sessions will be revoked immediately. If this account has historical invoices or audit records, it will be deactivated safely.
+              </p>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setRemoveTarget(null)}
+                  className="px-4 py-2 border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={removing}
+                  onClick={() => void handleConfirmRemoveStaff()}
+                  className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-semibold rounded-lg cursor-pointer"
+                >
+                  {removing ? 'Removing...' : 'Remove Account'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -438,7 +813,7 @@ export function StaffAndSettingsView({
             Pharmacy Settings, PAN/VAT & Backups
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Configure Nepal IRD PAN/VAT details, Bikram Sambat fiscal year, multi-branch counters, and data backup
+            Configure Nepal IRD PAN/VAT details, Bikram Sambat fiscal year, multi-branch counters, and account credentials
           </p>
         </div>
 
@@ -456,6 +831,8 @@ export function StaffAndSettingsView({
 
       {error && <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">{error}</div>}
       {message && <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">{message}</div>}
+
+      {myCredentialsCard}
 
       {pharmacy && (
         <form onSubmit={handleSaveSettings} className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 text-xs">

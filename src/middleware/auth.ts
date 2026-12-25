@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { eq, and, isNull, gt } from 'drizzle-orm';
+import { eq, and, isNull, gt, asc } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
-import { roles, users, userSessions, loginHistory } from '../db/schema.ts';
+import { branches, roles, users, userSessions, loginHistory } from '../db/schema.ts';
 import { ensureSeedData } from '../db/seed.ts';
 
 export type RoleName = 'owner' | 'manager' | 'pharmacist' | 'cashier' | 'inventory';
@@ -27,6 +27,7 @@ export const ROLE_PERMISSIONS: Record<RoleName, string[]> = {
     'accounting:view',
     'accounting:manage',
     'reports:view',
+    'staff:view',
     'staff:manage',
     'settings:manage',
     'audit:view',
@@ -93,13 +94,14 @@ export interface AuthenticatedUser {
   roleName: RoleName;
   permissions: string[];
   branchId: number | null;
+  hasPassword?: boolean;
 }
 
 export interface AuthRequest extends Request {
   authUser?: AuthenticatedUser;
 }
 
-const SESSION_SECRET = process.env['STAFF_SESSION_SECRET'] || crypto.randomBytes(32).toString('hex');
+const OPAQUE_STAFF_TOKEN_RE = /^staff\.[a-f0-9]{64}(?:\.[a-f0-9]{64})?$/;
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -111,33 +113,37 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
   const derived = crypto.scryptSync(password, salt, 64);
   const storedBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== storedBuf.length) return false;
   return crypto.timingSafeEqual(derived, storedBuf);
 }
 
+// 256-bit CSPRNG opaque bearer token; SHA-256 hash stored in PostgreSQL user_sessions.
+// Survives server restarts cleanly and is instantly revocable on logout/password reset.
 export function createSignedStaffToken(): { rawToken: string; tokenHash: string } {
   const nonce = crypto.randomBytes(32).toString('hex');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(nonce).digest('hex');
-  const rawToken = `staff.${nonce}.${sig}`;
+  const rawToken = `staff.${nonce}`;
   const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
   return { rawToken, tokenHash };
 }
 
-function verifyStaffTokenFormat(token: string): boolean {
-  if (!token.startsWith('staff.')) return false;
-  const parts = token.split('.');
-  if (parts.length !== 3) return false;
-  const [, nonce, sig] = parts;
-  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(nonce).digest('hex');
-  const sigBuf = Buffer.from(sig, 'hex');
-  const expBuf = Buffer.from(expected, 'hex');
-  if (sigBuf.length !== expBuf.length) return false;
-  return crypto.timingSafeEqual(sigBuf, expBuf);
+export function resolveRolePermissions(roleName: RoleName, permissionsJson?: string | null): string[] {
+  const fallback = ROLE_PERMISSIONS[roleName] ?? [];
+  if (!permissionsJson) return fallback;
+  try {
+    const parsed = JSON.parse(permissionsJson);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.filter((p): p is string => typeof p === 'string');
+    }
+  } catch {
+    // use fallback
+  }
+  return fallback;
 }
 
-async function loadAuthUserById(userId: number): Promise<AuthenticatedUser | null> {
+export async function loadAuthUserById(userId: number): Promise<AuthenticatedUser | null> {
   const rows = await db
     .select({
       id: users.id,
@@ -147,6 +153,7 @@ async function loadAuthUserById(userId: number): Promise<AuthenticatedUser | nul
       fullName: users.fullName,
       branchId: users.branchId,
       isActive: users.isActive,
+      passwordHash: users.passwordHash,
       roleName: roles.name,
       permissionsJson: roles.permissionsJson,
     })
@@ -159,13 +166,7 @@ async function loadAuthUserById(userId: number): Promise<AuthenticatedUser | nul
   if (!row || !row.isActive) return null;
 
   const roleName = (row.roleName as RoleName) || 'cashier';
-  let permissions: string[] = ROLE_PERMISSIONS[roleName] ?? [];
-  try {
-    const parsed = JSON.parse(row.permissionsJson);
-    if (Array.isArray(parsed) && parsed.length > 0) permissions = parsed;
-  } catch {
-    // fallback to ROLE_PERMISSIONS
-  }
+  const permissions = resolveRolePermissions(roleName, row.permissionsJson);
 
   return {
     id: row.id,
@@ -176,51 +177,62 @@ async function loadAuthUserById(userId: number): Promise<AuthenticatedUser | nul
     roleName,
     permissions,
     branchId: row.branchId,
+    hasPassword: Boolean(row.passwordHash && row.passwordHash.trim().length > 0),
   };
+}
+
+export async function getDefaultBranchId(): Promise<number | null> {
+  const rows = await db
+    .select({ id: branches.id })
+    .from(branches)
+    .orderBy(asc(branches.id))
+    .limit(1);
+  return rows[0]?.id ?? null;
 }
 
 export async function syncFirebaseUser(uid: string, email: string, name?: string): Promise<AuthenticatedUser> {
   await ensureSeedData();
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Check if user already exists by uid or email
+  // 1. Check if user already exists by uid
   const existingByUid = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
   if (existingByUid[0]) {
-    await db
-      .update(users)
-      .set({ email: normalizedEmail, lastLoginAt: new Date() })
-      .where(eq(users.id, existingByUid[0].id));
+    if (!existingByUid[0].isActive) {
+      throw new Error('INACTIVE: This account has been disabled by the pharmacy owner.');
+    }
+    const staleMs = existingByUid[0].lastLoginAt
+      ? Date.now() - new Date(existingByUid[0].lastLoginAt).getTime()
+      : Infinity;
+    if (staleMs > 5 * 60 * 1000) {
+      await db
+        .update(users)
+        .set({ lastLoginAt: new Date() })
+        .where(eq(users.id, existingByUid[0].id));
+    }
     const authUser = await loadAuthUserById(existingByUid[0].id);
-    if (!authUser) throw new Error('Account is inactive.');
+    if (!authUser) throw new Error('INACTIVE: This account has been disabled by the pharmacy owner.');
     return authUser;
   }
 
+  // 2. Check if user already exists by email (links staff/owner pre-created account to Google UID)
   const existingByEmail = await db.select().from(users).where(eq(users.email, normalizedEmail)).limit(1);
   if (existingByEmail[0]) {
+    if (!existingByEmail[0].isActive) {
+      throw new Error('INACTIVE: This account has been disabled by the pharmacy owner.');
+    }
     await db
       .update(users)
       .set({ uid, lastLoginAt: new Date() })
       .where(eq(users.id, existingByEmail[0].id));
     const authUser = await loadAuthUserById(existingByEmail[0].id);
-    if (!authUser) throw new Error('Account is inactive.');
+    if (!authUser) throw new Error('INACTIVE: This account has been disabled by the pharmacy owner.');
     return authUser;
   }
 
-  // Provision new user: Owner if primary owner email or no owner linked to Firebase yet, else Cashier
+  // 3. Provision new user: Owner if primary owner email or no owner linked to Firebase yet, else Cashier
   const ownerRoleRows = await db.select().from(roles).where(eq(roles.name, 'owner')).limit(1);
   const cashierRoleRows = await db.select().from(roles).where(eq(roles.name, 'cashier')).limit(1);
-  const existingLinkedOwners = await db
-    .select({ id: users.id })
-    .from(users)
-    .innerJoin(roles, eq(users.roleId, roles.id))
-    .where(eq(roles.name, 'owner'));
 
-  const isPrimaryOwner =
-    normalizedEmail === 'itofficer.com@gmail.com' ||
-    existingLinkedOwners.every((u) => u.id === 0) ||
-    existingLinkedOwners.length === 0;
-
-  // Also check if any real Firebase-linked owner exists
   const firebaseOwners = await db
     .select({ id: users.id, uid: users.uid })
     .from(users)
@@ -228,13 +240,18 @@ export async function syncFirebaseUser(uid: string, email: string, name?: string
     .where(eq(roles.name, 'owner'));
   const hasFirebaseOwner = firebaseOwners.some((o) => Boolean(o.uid));
 
-  const targetRoleId =
-    isPrimaryOwner || !hasFirebaseOwner
-      ? (ownerRoleRows[0]?.id ?? 1)
-      : (cashierRoleRows[0]?.id ?? ownerRoleRows[0]?.id ?? 1);
+  const isPrimaryOwner =
+    normalizedEmail === 'itofficer.com@gmail.com' ||
+    firebaseOwners.length === 0 ||
+    !hasFirebaseOwner;
+
+  const targetRoleId = isPrimaryOwner
+    ? (ownerRoleRows[0]?.id ?? 1)
+    : (cashierRoleRows[0]?.id ?? ownerRoleRows[0]?.id ?? 1);
 
   const baseUsername = normalizedEmail.split('@')[0].replace(/[^a-z0-9_]/gi, '').slice(0, 18) || 'user';
   const username = `${baseUsername}_${uid.slice(0, 5).toLowerCase()}`;
+  const defaultBranchId = await getDefaultBranchId();
 
   const inserted = await db
     .insert(users)
@@ -244,13 +261,13 @@ export async function syncFirebaseUser(uid: string, email: string, name?: string
       username,
       fullName: name?.trim() || normalizedEmail.split('@')[0],
       roleId: targetRoleId,
-      branchId: 1,
+      branchId: defaultBranchId,
       isActive: true,
       lastLoginAt: new Date(),
     })
     .onConflictDoUpdate({
       target: users.uid,
-      set: { email: normalizedEmail, lastLoginAt: new Date() },
+      set: { lastLoginAt: new Date() },
     })
     .returning();
 
@@ -284,10 +301,10 @@ export const requireAuth = async (
   }
 
   try {
-    // Path 1: Staff username/password bearer session token
+    // Path 1: Password-based bearer session token (Owner or Staff)
     if (token.startsWith('staff.')) {
-      if (!verifyStaffTokenFormat(token)) {
-        res.status(401).json({ error: 'Unauthorized: Invalid staff session signature' });
+      if (!OPAQUE_STAFF_TOKEN_RE.test(token)) {
+        res.status(401).json({ error: 'Unauthorized: Invalid session token format' });
         return;
       }
       const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -311,7 +328,7 @@ export const requireAuth = async (
 
       const authUser = await loadAuthUserById(sessionRows[0].userId);
       if (!authUser) {
-        res.status(401).json({ error: 'User account is inactive.' });
+        res.status(403).json({ error: 'This account has been disabled by the pharmacy owner.' });
         return;
       }
 
@@ -329,9 +346,14 @@ export const requireAuth = async (
     );
     req.authUser = authUser;
     next();
-  } catch (error) {
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg.startsWith('INACTIVE:')) {
+      res.status(403).json({ error: msg.replace('INACTIVE:', '').trim() });
+      return;
+    }
     console.error('Authentication verification failed:', error);
-    res.status(401).json({ error: 'Unauthorized: Invalid or expired token' });
+    res.status(401).json({ error: 'Unauthorized: Invalid or expired session. Please sign in again.' });
   }
 };
 
